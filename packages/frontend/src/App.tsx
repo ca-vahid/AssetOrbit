@@ -21,6 +21,7 @@ import Locations from './pages/Locations';
 import AdminSettings from './pages/AdminSettings';
 import ImportRuns from './pages/ImportRuns';
 import MissingBySource from './pages/MissingBySource';
+import Export from './pages/Export';
 import { PhotoBatchProvider } from './contexts/PhotoBatchContext';
 
 // Create a query client for React Query
@@ -277,6 +278,7 @@ const App: React.FC = () => {
                   <Route path="assets/new" element={<AddAsset />} />
                   <Route path="assets/:id/edit" element={<EditAsset />} />
                   <Route path="assets/bulk" element={<BulkUpload />} />
+                  <Route path="assets/export" element={<Export />} />
                   
                   {/* Management */}
                   <Route path="management/technicians" element={<Technicians />} />

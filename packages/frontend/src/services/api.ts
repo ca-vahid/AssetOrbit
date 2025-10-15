@@ -332,6 +332,8 @@ export const customFieldsApi = {
 };
 
 export const activitiesApi = {
+  getAll: (params?: any) => 
+    api.get<Activity[]>('/activities', { params }).then(res => res.data),
   getByEntity: (entityType: string, entityId: string) => 
     api.get<Activity[]>(`/activities/${entityType}/${entityId}`).then(res => res.data),
 };

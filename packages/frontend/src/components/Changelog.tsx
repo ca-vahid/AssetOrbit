@@ -19,6 +19,36 @@ interface ChangelogProps {
 
 const changelog: ChangelogEntry[] = [
   {
+    version: 'v0.98',
+    date: 'October 15, 2025',
+    changes: {
+      features: [
+        'Full Export Functionality: Comprehensive export system for all entity types (Assets, Staff, Locations, Departments, Vendors, Activity Logs)',
+        'Multi-Select Filtering: Advanced checkbox-based filtering allowing multiple selections across Status, Asset Type, and Condition',
+        'Dual Format Support: Export to CSV (universal compatibility) or Excel (formatted with styling) with proper file generation',
+        'Export History Tracking: View recent export activities with detailed metadata in sidebar',
+        'Azure AD Integration: Export includes real user names and emails from Azure Active Directory',
+      ],
+      improvements: [
+        'Separated User Fields: Export now has distinct "Assigned To" (name) and "Assigned Email" columns for better data organization',
+        'Visual Filter UI: Modern checkbox grid layout with hover effects and clear controls for each filter category',
+        'Filter Count Display: Export button shows active filter count (e.g., "Export Assets as EXCEL (3 filters)")',
+        'Clear Controls: Individual "Clear" buttons per filter category plus "Clear All Filters" option',
+        'Professional Excel Formatting: Bold headers with grey background and auto-sized columns',
+        'Smart Route Ordering: Export routes properly prioritized to prevent routing conflicts',
+        'Enhanced Error Logging: Detailed error messages and stack traces for troubleshooting',
+      ],
+      bugFixes: [
+        'Fixed 404 error from duplicate /api prefix in export URL construction',
+        'Fixed route ordering issue where /export was treated as asset ID',
+        'Fixed ExcelJS dynamic import issue - properly accessing default export',
+        'Fixed TypeScript type errors in Prisma multi-value filter queries',
+        'Fixed assigned user data enrichment from Azure AD during export',
+        'Fixed empty "Assigned To" fields by implementing Azure AD user lookup',
+      ],
+    },
+  },
+  {
     version: 'v0.97',
     date: 'August 19, 2025',
     changes: {

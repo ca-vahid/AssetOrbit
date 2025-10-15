@@ -104,4 +104,87 @@ router.put('/:id', requireRole([USER_ROLES.ADMIN]), async (req: Request, res: Re
   }
 });
 
+// GET /api/departments/export - Export departments to CSV or Excel
+router.get('/export', async (req: Request, res: Response) => {
+  try {
+    const { format = 'csv' } = req.query;
+
+    const departments = await prisma.department.findMany({
+      where: { isActive: true },
+      include: {
+        _count: {
+          select: {
+            assets: true,
+          },
+        },
+      },
+      orderBy: { name: 'asc' },
+    });
+
+    if (format === 'excel') {
+      const ExcelJS = await import('exceljs');
+      const workbook = new ExcelJS.Workbook();
+      const worksheet = workbook.addWorksheet('Departments');
+
+      worksheet.columns = [
+        { header: 'Name', key: 'name', width: 30 },
+        { header: 'Description', key: 'description', width: 50 },
+        { header: 'Asset Count', key: 'assetCount', width: 15 },
+        { header: 'Active', key: 'isActive', width: 10 },
+      ];
+
+      departments.forEach((dept) => {
+        worksheet.addRow({
+          name: dept.name,
+          description: dept.description || '',
+          assetCount: dept._count.assets,
+          isActive: dept.isActive ? 'Yes' : 'No',
+        });
+      });
+
+      worksheet.getRow(1).font = { bold: true };
+      worksheet.getRow(1).fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: 'FFE0E0E0' },
+      };
+
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename=departments_export_${new Date().toISOString().split('T')[0]}.xlsx`);
+
+      await workbook.xlsx.write(res);
+      res.end();
+    } else {
+      const csvWriter = await import('csv-writer');
+      const createCsvStringifier = csvWriter.createObjectCsvStringifier;
+
+      const csvStringifier = createCsvStringifier({
+        header: [
+          { id: 'name', title: 'Name' },
+          { id: 'description', title: 'Description' },
+          { id: 'assetCount', title: 'Asset Count' },
+          { id: 'isActive', title: 'Active' },
+        ],
+      });
+
+      const records = departments.map((dept) => ({
+        name: dept.name,
+        description: dept.description || '',
+        assetCount: dept._count.assets,
+        isActive: dept.isActive ? 'Yes' : 'No',
+      }));
+
+      const csvOutput = csvStringifier.getHeaderString() + csvStringifier.stringifyRecords(records);
+
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', `attachment; filename=departments_export_${new Date().toISOString().split('T')[0]}.csv`);
+
+      res.send(csvOutput);
+    }
+  } catch (error) {
+    logger.error('Error exporting departments:', error);
+    res.status(500).json({ error: 'Failed to export departments' });
+  }
+});
+
 export default router; 

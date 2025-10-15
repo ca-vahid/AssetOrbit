@@ -302,4 +302,99 @@ router.get('/countries', async (req: Request, res: Response) => {
   }
 });
 
+// GET /api/locations/export - Export locations to CSV or Excel
+router.get('/export', async (req: Request, res: Response) => {
+  try {
+    const { format = 'csv' } = req.query;
+
+    const locations = await prisma.location.findMany({
+      where: { isActive: true },
+      include: {
+        _count: {
+          select: {
+            assets: true,
+          },
+        },
+      },
+      orderBy: [
+        { country: 'asc' },
+        { province: 'asc' },
+        { city: 'asc' },
+      ],
+    });
+
+    if (format === 'excel') {
+      const ExcelJS = await import('exceljs');
+      const workbook = new ExcelJS.Workbook();
+      const worksheet = workbook.addWorksheet('Locations');
+
+      worksheet.columns = [
+        { header: 'City', key: 'city', width: 20 },
+        { header: 'Province', key: 'province', width: 20 },
+        { header: 'Country', key: 'country', width: 15 },
+        { header: 'Source', key: 'source', width: 15 },
+        { header: 'Asset Count', key: 'assetCount', width: 15 },
+        { header: 'Active', key: 'isActive', width: 10 },
+      ];
+
+      locations.forEach((location) => {
+        worksheet.addRow({
+          city: location.city,
+          province: location.province,
+          country: location.country,
+          source: location.source,
+          assetCount: location._count.assets,
+          isActive: location.isActive ? 'Yes' : 'No',
+        });
+      });
+
+      worksheet.getRow(1).font = { bold: true };
+      worksheet.getRow(1).fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: 'FFE0E0E0' },
+      };
+
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename=locations_export_${new Date().toISOString().split('T')[0]}.xlsx`);
+
+      await workbook.xlsx.write(res);
+      res.end();
+    } else {
+      const csvWriter = await import('csv-writer');
+      const createCsvStringifier = csvWriter.createObjectCsvStringifier;
+
+      const csvStringifier = createCsvStringifier({
+        header: [
+          { id: 'city', title: 'City' },
+          { id: 'province', title: 'Province' },
+          { id: 'country', title: 'Country' },
+          { id: 'source', title: 'Source' },
+          { id: 'assetCount', title: 'Asset Count' },
+          { id: 'isActive', title: 'Active' },
+        ],
+      });
+
+      const records = locations.map((location) => ({
+        city: location.city,
+        province: location.province,
+        country: location.country,
+        source: location.source,
+        assetCount: location._count.assets,
+        isActive: location.isActive ? 'Yes' : 'No',
+      }));
+
+      const csvOutput = csvStringifier.getHeaderString() + csvStringifier.stringifyRecords(records);
+
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', `attachment; filename=locations_export_${new Date().toISOString().split('T')[0]}.csv`);
+
+      res.send(csvOutput);
+    }
+  } catch (error) {
+    logger.error('Error exporting locations:', error);
+    res.status(500).json({ error: 'Failed to export locations' });
+  }
+});
+
 export default router; 

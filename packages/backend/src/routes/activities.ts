@@ -9,6 +9,37 @@ const router = Router();
 // All routes require authentication
 router.use(authenticateJwt);
 
+// GET /api/activities - Get all activities with optional filters
+router.get('/', async (req: Request, res: Response) => {
+  try {
+    const { action, entityType, limit = '100' } = req.query;
+
+    const where: any = {};
+    if (action) where.action = action as string;
+    if (entityType) where.entityType = entityType as string;
+
+    const activities = await prisma.activityLog.findMany({
+      where,
+      include: {
+        user: {
+          select: {
+            id: true,
+            displayName: true,
+            email: true,
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: parseInt(limit as string),
+    });
+
+    res.json(activities);
+  } catch (error) {
+    logger.error('Error fetching activities:', error);
+    res.status(500).json({ error: 'Failed to fetch activities' });
+  }
+});
+
 // GET /api/activities/:entityType/:entityId - Get activities for a specific entity
 router.get('/:entityType/:entityId', async (req: Request, res: Response) => {
   try {
@@ -91,6 +122,98 @@ router.get('/:entityType/:entityId', async (req: Request, res: Response) => {
   } catch (error) {
     logger.error('Error fetching activities:', error);
     res.status(500).json({ error: 'Failed to fetch activities' });
+  }
+});
+
+// GET /api/activities/export - Export activity log to CSV or Excel (requires ADMIN)
+router.get('/export', async (req: Request, res: Response) => {
+  try {
+    const { format = 'csv', limit = '1000' } = req.query;
+
+    const activities = await prisma.activityLog.findMany({
+      include: {
+        user: {
+          select: {
+            displayName: true,
+            email: true,
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: parseInt(limit as string),
+    });
+
+    if (format === 'excel') {
+      const ExcelJS = await import('exceljs');
+      const workbook = new ExcelJS.Workbook();
+      const worksheet = workbook.addWorksheet('Activity Log');
+
+      worksheet.columns = [
+        { header: 'Date', key: 'date', width: 20 },
+        { header: 'User', key: 'user', width: 25 },
+        { header: 'Action', key: 'action', width: 15 },
+        { header: 'Entity Type', key: 'entityType', width: 15 },
+        { header: 'Entity ID', key: 'entityId', width: 35 },
+        { header: 'Changes', key: 'changes', width: 50 },
+      ];
+
+      activities.forEach((activity) => {
+        worksheet.addRow({
+          date: activity.createdAt.toISOString(),
+          user: activity.user ? `${activity.user.displayName} (${activity.user.email})` : 'System',
+          action: activity.action,
+          entityType: activity.entityType,
+          entityId: activity.entityId || '',
+          changes: activity.changes || '',
+        });
+      });
+
+      worksheet.getRow(1).font = { bold: true };
+      worksheet.getRow(1).fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: 'FFE0E0E0' },
+      };
+
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename=activities_export_${new Date().toISOString().split('T')[0]}.xlsx`);
+
+      await workbook.xlsx.write(res);
+      res.end();
+    } else {
+      const csvWriter = await import('csv-writer');
+      const createCsvStringifier = csvWriter.createObjectCsvStringifier;
+
+      const csvStringifier = createCsvStringifier({
+        header: [
+          { id: 'date', title: 'Date' },
+          { id: 'user', title: 'User' },
+          { id: 'action', title: 'Action' },
+          { id: 'entityType', title: 'Entity Type' },
+          { id: 'entityId', title: 'Entity ID' },
+          { id: 'changes', title: 'Changes' },
+        ],
+      });
+
+      const records = activities.map((activity) => ({
+        date: activity.createdAt.toISOString(),
+        user: activity.user ? `${activity.user.displayName} (${activity.user.email})` : 'System',
+        action: activity.action,
+        entityType: activity.entityType,
+        entityId: activity.entityId || '',
+        changes: activity.changes || '',
+      }));
+
+      const csvOutput = csvStringifier.getHeaderString() + csvStringifier.stringifyRecords(records);
+
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', `attachment; filename=activities_export_${new Date().toISOString().split('T')[0]}.csv`);
+
+      res.send(csvOutput);
+    }
+  } catch (error) {
+    logger.error('Error exporting activities:', error);
+    res.status(500).json({ error: 'Failed to export activities' });
   }
 });
 

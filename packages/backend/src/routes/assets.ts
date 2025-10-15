@@ -681,6 +681,304 @@ router.get('/stats', async (req: Request, res: Response) => {
   }
 });
 
+// GET /api/assets/export - Export assets to CSV or Excel
+// NOTE: This route MUST come before /:id to avoid "export" being treated as an ID
+router.get('/export', async (req: Request, res: Response) => {
+  try {
+    const { format = 'csv', ...filters } = req.query;
+    const user = (req as any).user;
+    const userId = getUserId(user);
+
+    // Build where clause using same logic as the main GET route
+    const where: Prisma.AssetWhereInput = {};
+
+    if (filters.search) {
+      const searchStr = filters.search as string;
+      where.OR = [
+        { assetTag: { contains: searchStr } },
+        { make: { contains: searchStr } },
+        { model: { contains: searchStr } },
+        { serialNumber: { contains: searchStr } },
+        { notes: { contains: searchStr } },
+        // Search within custom field values
+        {
+          customFieldValues: {
+            some: {
+              value: {
+                contains: searchStr,
+              },
+            },
+          },
+        },
+      ];
+    }
+
+    // Handle status filter (single or multiple values)
+    if (filters.status) {
+      const statuses = (filters.status as string).split(',').filter(s => isValidAssetStatus(s));
+      if (statuses.length === 1) {
+        where.status = statuses[0];
+      } else if (statuses.length > 1) {
+        where.status = { in: statuses } as any;
+      }
+    }
+    
+    // Handle condition filter (single or multiple values)
+    if (filters.condition) {
+      const conditions = (filters.condition as string).split(',').filter(c => isValidAssetCondition(c));
+      if (conditions.length === 1) {
+        where.condition = conditions[0];
+      } else if (conditions.length > 1) {
+        where.condition = { in: conditions } as any;
+      }
+    }
+    
+    // Handle assetType filter (single or multiple values)
+    if (filters.assetType) {
+      const types = (filters.assetType as string).split(',').filter(t => isValidAssetType(t));
+      if (types.length === 1) {
+        where.assetType = types[0];
+      } else if (types.length > 1) {
+        where.assetType = { in: types } as any;
+      }
+    }
+    if (filters.departmentId) {
+      where.departmentId = filters.departmentId as string;
+    }
+    if (filters.locationId) {
+      where.locationId = filters.locationId as string;
+    }
+    if (filters.assignedToId) {
+      where.assignedToId = filters.assignedToId as string;
+    }
+
+    // Fetch all matching assets
+    const assets = await prisma.asset.findMany({
+      where,
+      include: {
+        assignedTo: {
+          select: {
+            displayName: true,
+            email: true,
+          },
+        },
+        department: true,
+        location: true,
+        vendor: true,
+      },
+      orderBy: { assetTag: 'asc' },
+    });
+
+    // Enrich assets with Azure AD staff information for assigned users
+    const enrichedAssets = await Promise.all(
+      assets.map(async (asset) => {
+        if (asset.assignedToAadId) {
+          try {
+            // Check if assignedToAadId is a GUID or a username
+            const isGuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(asset.assignedToAadId);
+            
+            if (isGuid) {
+              const staffMember = await graphService.getStaffMember(asset.assignedToAadId);
+              return {
+                ...asset,
+                assignedToStaff: staffMember,
+              };
+            } else {
+              // Try to resolve username to AAD GUID
+              const userMap = await graphService.findUsersBySamAccount([asset.assignedToAadId]);
+              const resolvedUser = userMap[asset.assignedToAadId];
+              
+              if (resolvedUser && resolvedUser.id) {
+                const staffMember = await graphService.getStaffMember(resolvedUser.id);
+                return {
+                  ...asset,
+                  assignedToStaff: staffMember,
+                };
+              }
+            }
+          } catch (error) {
+            // Silently fail for individual user lookups during export
+          }
+        }
+        return asset;
+      })
+    );
+
+    // Log export activity
+    await logActivity(
+      userId,
+      ACTIVITY_ACTIONS.EXPORT,
+      ENTITY_TYPES.ASSET,
+      'export',
+      undefined,
+      {
+        format,
+        count: enrichedAssets.length,
+        filters: where,
+      }
+    );
+
+    if (format === 'excel') {
+      // Import ExcelJS dynamically
+      const ExcelJSModule = await import('exceljs');
+      const ExcelJS = ExcelJSModule.default || ExcelJSModule;
+      const workbook = new ExcelJS.Workbook();
+      const worksheet = workbook.addWorksheet('Assets');
+
+      // Define columns
+      worksheet.columns = [
+        { header: 'Asset Tag', key: 'assetTag', width: 15 },
+        { header: 'Type', key: 'assetType', width: 12 },
+        { header: 'Status', key: 'status', width: 12 },
+        { header: 'Condition', key: 'condition', width: 12 },
+        { header: 'Make', key: 'make', width: 15 },
+        { header: 'Model', key: 'model', width: 20 },
+        { header: 'Serial Number', key: 'serialNumber', width: 20 },
+        { header: 'Assigned To', key: 'assignedTo', width: 30 },
+        { header: 'Assigned Email', key: 'assignedEmail', width: 35 },
+        { header: 'Department', key: 'department', width: 20 },
+        { header: 'Location', key: 'location', width: 20 },
+        { header: 'Vendor', key: 'vendor', width: 20 },
+        { header: 'Purchase Date', key: 'purchaseDate', width: 15 },
+        { header: 'Purchase Price', key: 'purchasePrice', width: 15 },
+        { header: 'Warranty End', key: 'warrantyEndDate', width: 15 },
+        { header: 'Notes', key: 'notes', width: 30 },
+      ];
+
+      // Add rows
+      enrichedAssets.forEach((asset: any) => {
+        // Get assigned user info - prioritize Azure AD staff info
+        let assignedToName = '';
+        let assignedToEmail = '';
+        
+        if (asset.assignedToStaff) {
+          assignedToName = asset.assignedToStaff.displayName || '';
+          assignedToEmail = asset.assignedToStaff.mail || '';
+        } else if (asset.assignedTo) {
+          assignedToName = asset.assignedTo.displayName || '';
+          assignedToEmail = asset.assignedTo.email || '';
+        }
+
+        worksheet.addRow({
+          assetTag: asset.assetTag,
+          assetType: asset.assetType,
+          status: asset.status,
+          condition: asset.condition,
+          make: asset.make,
+          model: asset.model,
+          serialNumber: asset.serialNumber || '',
+          assignedTo: assignedToName,
+          assignedEmail: assignedToEmail,
+          department: asset.department?.name || '',
+          location: asset.location ? `${asset.location.city}, ${asset.location.province}` : '',
+          vendor: asset.vendor?.name || '',
+          purchaseDate: asset.purchaseDate ? asset.purchaseDate.toISOString().split('T')[0] : '',
+          purchasePrice: asset.purchasePrice ? asset.purchasePrice.toString() : '',
+          warrantyEndDate: asset.warrantyEndDate ? asset.warrantyEndDate.toISOString().split('T')[0] : '',
+          notes: asset.notes || '',
+        });
+      });
+
+      // Style the header row
+      worksheet.getRow(1).font = { bold: true };
+      worksheet.getRow(1).fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: 'FFE0E0E0' },
+      };
+
+      // Set response headers
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename=assets_export_${new Date().toISOString().split('T')[0]}.xlsx`);
+
+      // Write to response
+      await workbook.xlsx.write(res);
+      res.end();
+    } else {
+      // CSV Export
+      const csvWriter = await import('csv-writer');
+      const createCsvStringifier = csvWriter.createObjectCsvStringifier;
+
+      const csvStringifier = createCsvStringifier({
+        header: [
+          { id: 'assetTag', title: 'Asset Tag' },
+          { id: 'assetType', title: 'Type' },
+          { id: 'status', title: 'Status' },
+          { id: 'condition', title: 'Condition' },
+          { id: 'make', title: 'Make' },
+          { id: 'model', title: 'Model' },
+          { id: 'serialNumber', title: 'Serial Number' },
+          { id: 'assignedTo', title: 'Assigned To' },
+          { id: 'assignedEmail', title: 'Assigned Email' },
+          { id: 'department', title: 'Department' },
+          { id: 'location', title: 'Location' },
+          { id: 'vendor', title: 'Vendor' },
+          { id: 'purchaseDate', title: 'Purchase Date' },
+          { id: 'purchasePrice', title: 'Purchase Price' },
+          { id: 'warrantyEndDate', title: 'Warranty End' },
+          { id: 'notes', title: 'Notes' },
+        ],
+      });
+
+      const records = enrichedAssets.map((asset: any) => {
+        // Get assigned user info - prioritize Azure AD staff info
+        let assignedToName = '';
+        let assignedToEmail = '';
+        
+        if (asset.assignedToStaff) {
+          assignedToName = asset.assignedToStaff.displayName || '';
+          assignedToEmail = asset.assignedToStaff.mail || '';
+        } else if (asset.assignedTo) {
+          assignedToName = asset.assignedTo.displayName || '';
+          assignedToEmail = asset.assignedTo.email || '';
+        }
+
+        return {
+          assetTag: asset.assetTag,
+          assetType: asset.assetType,
+          status: asset.status,
+          condition: asset.condition,
+          make: asset.make,
+          model: asset.model,
+          serialNumber: asset.serialNumber || '',
+          assignedTo: assignedToName,
+          assignedEmail: assignedToEmail,
+          department: asset.department?.name || '',
+          location: asset.location ? `${asset.location.city}, ${asset.location.province}` : '',
+          vendor: asset.vendor?.name || '',
+          purchaseDate: asset.purchaseDate ? asset.purchaseDate.toISOString().split('T')[0] : '',
+          purchasePrice: asset.purchasePrice ? asset.purchasePrice.toString() : '',
+          warrantyEndDate: asset.warrantyEndDate ? asset.warrantyEndDate.toISOString().split('T')[0] : '',
+          notes: asset.notes || '',
+        };
+      });
+
+      const csvOutput = csvStringifier.getHeaderString() + csvStringifier.stringifyRecords(records);
+
+      // Set response headers
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', `attachment; filename=assets_export_${new Date().toISOString().split('T')[0]}.csv`);
+
+      res.send(csvOutput);
+    }
+  } catch (error) {
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    const errorStack = error instanceof Error ? error.stack : undefined;
+    
+    logger.error('Error exporting assets:');
+    logger.error('Message:', errorMessage);
+    logger.error('Stack:', errorStack);
+    logger.error('Query params:', req.query);
+    
+    console.error('FULL ERROR:', error);
+    
+    res.status(500).json({ 
+      error: 'Failed to export assets',
+      details: errorMessage
+    });
+  }
+});
+
 // GET /api/assets/:id - Get single asset by ID
 router.get('/:id', async (req: Request, res: Response) => {
   try {
@@ -1624,205 +1922,6 @@ router.post('/bulk', requireRole([USER_ROLES.WRITE, USER_ROLES.ADMIN]), async (r
   } catch (error) {
     logger.error('Error in bulk operation:', error);
     res.status(500).json({ error: 'Failed to perform bulk operation' });
-  }
-});
-
-// GET /api/assets/export - Export assets to CSV or Excel
-router.get('/export', async (req: Request, res: Response) => {
-  try {
-    const { format = 'csv', ...filters } = req.query;
-    const user = (req as any).user;
-    const userId = getUserId(user);
-
-    // Build where clause using same logic as the main GET route
-    const where: Prisma.AssetWhereInput = {};
-
-    if (filters.search) {
-      const searchStr = filters.search as string;
-      where.OR = [
-        { assetTag: { contains: searchStr } },
-        { make: { contains: searchStr } },
-        { model: { contains: searchStr } },
-        { serialNumber: { contains: searchStr } },
-        { notes: { contains: searchStr } },
-        // Search within custom field values
-        {
-          customFieldValues: {
-            some: {
-              value: {
-                contains: searchStr,
-              },
-            },
-          },
-        },
-      ];
-    }
-
-    if (filters.status && isValidAssetStatus(filters.status as string)) {
-      where.status = filters.status as string;
-    }
-    if (filters.condition && isValidAssetCondition(filters.condition as string)) {
-      where.condition = filters.condition as string;
-    }
-    if (filters.assetType && isValidAssetType(filters.assetType as string)) {
-      where.assetType = filters.assetType as string;
-    }
-    if (filters.departmentId) {
-      where.departmentId = filters.departmentId as string;
-    }
-    if (filters.locationId) {
-      where.locationId = filters.locationId as string;
-    }
-    if (filters.assignedToId) {
-      where.assignedToId = filters.assignedToId as string;
-    }
-
-    // Fetch all matching assets
-    const assets = await prisma.asset.findMany({
-      where,
-      include: {
-        assignedTo: {
-          select: {
-            displayName: true,
-            email: true,
-          },
-        },
-        department: true,
-        location: true,
-        vendor: true,
-      },
-      orderBy: { assetTag: 'asc' },
-    });
-
-    // Log export activity
-    await logActivity(
-      userId,
-      ACTIVITY_ACTIONS.EXPORT,
-      ENTITY_TYPES.ASSET,
-      'export',
-      undefined,
-      {
-        format,
-        count: assets.length,
-        filters: where,
-      }
-    );
-
-    if (format === 'excel') {
-      // Import ExcelJS dynamically
-      const ExcelJS = await import('exceljs');
-      const workbook = new ExcelJS.Workbook();
-      const worksheet = workbook.addWorksheet('Assets');
-
-      // Define columns
-      worksheet.columns = [
-        { header: 'Asset Tag', key: 'assetTag', width: 15 },
-        { header: 'Type', key: 'assetType', width: 12 },
-        { header: 'Status', key: 'status', width: 12 },
-        { header: 'Condition', key: 'condition', width: 12 },
-        { header: 'Make', key: 'make', width: 15 },
-        { header: 'Model', key: 'model', width: 20 },
-        { header: 'Serial Number', key: 'serialNumber', width: 20 },
-        { header: 'Assigned To', key: 'assignedTo', width: 25 },
-        { header: 'Department', key: 'department', width: 20 },
-        { header: 'Location', key: 'location', width: 20 },
-        { header: 'Vendor', key: 'vendor', width: 20 },
-        { header: 'Purchase Date', key: 'purchaseDate', width: 15 },
-        { header: 'Purchase Price', key: 'purchasePrice', width: 15 },
-        { header: 'Warranty End', key: 'warrantyEndDate', width: 15 },
-        { header: 'Notes', key: 'notes', width: 30 },
-      ];
-
-      // Add rows
-      assets.forEach((asset) => {
-        worksheet.addRow({
-          assetTag: asset.assetTag,
-          assetType: asset.assetType,
-          status: asset.status,
-          condition: asset.condition,
-          make: asset.make,
-          model: asset.model,
-          serialNumber: asset.serialNumber || '',
-          assignedTo: asset.assignedTo ? `${asset.assignedTo.displayName} (${asset.assignedTo.email})` : '',
-          department: asset.department?.name || '',
-          location: asset.location ? `${asset.location.city}, ${asset.location.province}` : '',
-          vendor: asset.vendor?.name || '',
-          purchaseDate: asset.purchaseDate ? asset.purchaseDate.toISOString().split('T')[0] : '',
-          purchasePrice: asset.purchasePrice ? asset.purchasePrice.toString() : '',
-          warrantyEndDate: asset.warrantyEndDate ? asset.warrantyEndDate.toISOString().split('T')[0] : '',
-          notes: asset.notes || '',
-        });
-      });
-
-      // Style the header row
-      worksheet.getRow(1).font = { bold: true };
-      worksheet.getRow(1).fill = {
-        type: 'pattern',
-        pattern: 'solid',
-        fgColor: { argb: 'FFE0E0E0' },
-      };
-
-      // Set response headers
-      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-      res.setHeader('Content-Disposition', `attachment; filename=assets_export_${new Date().toISOString().split('T')[0]}.xlsx`);
-
-      // Write to response
-      await workbook.xlsx.write(res);
-      res.end();
-    } else {
-      // CSV Export
-      const csvWriter = await import('csv-writer');
-      const createCsvStringifier = csvWriter.createObjectCsvStringifier;
-
-      const csvStringifier = createCsvStringifier({
-        header: [
-          { id: 'assetTag', title: 'Asset Tag' },
-          { id: 'assetType', title: 'Type' },
-          { id: 'status', title: 'Status' },
-          { id: 'condition', title: 'Condition' },
-          { id: 'make', title: 'Make' },
-          { id: 'model', title: 'Model' },
-          { id: 'serialNumber', title: 'Serial Number' },
-          { id: 'assignedTo', title: 'Assigned To' },
-          { id: 'department', title: 'Department' },
-          { id: 'location', title: 'Location' },
-          { id: 'vendor', title: 'Vendor' },
-          { id: 'purchaseDate', title: 'Purchase Date' },
-          { id: 'purchasePrice', title: 'Purchase Price' },
-          { id: 'warrantyEndDate', title: 'Warranty End' },
-          { id: 'notes', title: 'Notes' },
-        ],
-      });
-
-      const records = assets.map((asset) => ({
-        assetTag: asset.assetTag,
-        assetType: asset.assetType,
-        status: asset.status,
-        condition: asset.condition,
-        make: asset.make,
-        model: asset.model,
-        serialNumber: asset.serialNumber || '',
-        assignedTo: asset.assignedTo ? `${asset.assignedTo.displayName} (${asset.assignedTo.email})` : '',
-        department: asset.department?.name || '',
-        location: asset.location ? `${asset.location.city}, ${asset.location.province}` : '',
-        vendor: asset.vendor?.name || '',
-        purchaseDate: asset.purchaseDate ? asset.purchaseDate.toISOString().split('T')[0] : '',
-        purchasePrice: asset.purchasePrice ? asset.purchasePrice.toString() : '',
-        warrantyEndDate: asset.warrantyEndDate ? asset.warrantyEndDate.toISOString().split('T')[0] : '',
-        notes: asset.notes || '',
-      }));
-
-      const csvOutput = csvStringifier.getHeaderString() + csvStringifier.stringifyRecords(records);
-
-      // Set response headers
-      res.setHeader('Content-Type', 'text/csv');
-      res.setHeader('Content-Disposition', `attachment; filename=assets_export_${new Date().toISOString().split('T')[0]}.csv`);
-
-      res.send(csvOutput);
-    }
-  } catch (error) {
-    logger.error('Error exporting assets:', error);
-    res.status(500).json({ error: 'Failed to export assets' });
   }
 });
 

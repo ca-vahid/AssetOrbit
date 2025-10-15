@@ -213,4 +213,124 @@ router.get('/debug/permissions', async (req: Request, res: Response) => {
   }
 });
 
+// GET /api/staff/export - Export staff with assigned assets to CSV or Excel
+router.get('/export', async (req: Request, res: Response) => {
+  try {
+    const { format = 'csv' } = req.query;
+    const prisma = (await import('../services/database.js')).default;
+
+    // Get all assets with assigned staff
+    const assets = await prisma.asset.findMany({
+      where: {
+        assignedToId: { not: null },
+      },
+      include: {
+        assignedTo: true,
+        department: true,
+        location: true,
+      },
+      orderBy: {
+        assignedTo: {
+          displayName: 'asc',
+        },
+      },
+    });
+
+    // Group by staff member
+    const staffMap = new Map<string, any>();
+    
+    for (const asset of assets) {
+      if (!asset.assignedTo) continue;
+      
+      const staffId = asset.assignedTo.id;
+      if (!staffMap.has(staffId)) {
+        staffMap.set(staffId, {
+          displayName: asset.assignedTo.displayName,
+          email: asset.assignedTo.email,
+          assets: [],
+        });
+      }
+      
+      staffMap.get(staffId).assets.push({
+        assetTag: asset.assetTag,
+        assetType: asset.assetType,
+        make: asset.make,
+        model: asset.model,
+        department: asset.department?.name || '',
+        location: asset.location ? `${asset.location.city}, ${asset.location.province}` : '',
+      });
+    }
+
+    const staffList = Array.from(staffMap.values());
+
+    if (format === 'excel') {
+      const ExcelJS = await import('exceljs');
+      const workbook = new ExcelJS.Workbook();
+      const worksheet = workbook.addWorksheet('Staff & Assets');
+
+      worksheet.columns = [
+        { header: 'Display Name', key: 'displayName', width: 30 },
+        { header: 'Email', key: 'email', width: 35 },
+        { header: 'Asset Count', key: 'assetCount', width: 15 },
+        { header: 'Asset Tags', key: 'assetTags', width: 50 },
+        { header: 'Asset Types', key: 'assetTypes', width: 30 },
+      ];
+
+      staffList.forEach((staff) => {
+        worksheet.addRow({
+          displayName: staff.displayName,
+          email: staff.email,
+          assetCount: staff.assets.length,
+          assetTags: staff.assets.map((a: any) => a.assetTag).join(', '),
+          assetTypes: staff.assets.map((a: any) => a.assetType).join(', '),
+        });
+      });
+
+      worksheet.getRow(1).font = { bold: true };
+      worksheet.getRow(1).fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: 'FFE0E0E0' },
+      };
+
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename=staff_export_${new Date().toISOString().split('T')[0]}.xlsx`);
+
+      await workbook.xlsx.write(res);
+      res.end();
+    } else {
+      const csvWriter = await import('csv-writer');
+      const createCsvStringifier = csvWriter.createObjectCsvStringifier;
+
+      const csvStringifier = createCsvStringifier({
+        header: [
+          { id: 'displayName', title: 'Display Name' },
+          { id: 'email', title: 'Email' },
+          { id: 'assetCount', title: 'Asset Count' },
+          { id: 'assetTags', title: 'Asset Tags' },
+          { id: 'assetTypes', title: 'Asset Types' },
+        ],
+      });
+
+      const records = staffList.map((staff) => ({
+        displayName: staff.displayName,
+        email: staff.email,
+        assetCount: staff.assets.length,
+        assetTags: staff.assets.map((a: any) => a.assetTag).join(', '),
+        assetTypes: staff.assets.map((a: any) => a.assetType).join(', '),
+      }));
+
+      const csvOutput = csvStringifier.getHeaderString() + csvStringifier.stringifyRecords(records);
+
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', `attachment; filename=staff_export_${new Date().toISOString().split('T')[0]}.csv`);
+
+      res.send(csvOutput);
+    }
+  } catch (error) {
+    logger.error('Error exporting staff:', error);
+    res.status(500).json({ error: 'Failed to export staff' });
+  }
+});
+
 export default router; 
