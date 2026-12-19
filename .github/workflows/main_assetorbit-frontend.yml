@@ -25,10 +25,10 @@ jobs:
           submodules: false
 
       # 2. Set up Node.js
-      - name: Use Node.js 20.x
-        uses: actions/setup-node@v3
+      - name: Use Node.js 24.x
+        uses: actions/setup-node@v4
         with:
-          node-version: '20.x'
+          node-version: '24.x'
           cache: npm
           # Remove cache-dependency-path since we have no lock file
 
